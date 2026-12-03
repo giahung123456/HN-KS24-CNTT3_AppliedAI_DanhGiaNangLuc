@@ -38,4 +38,32 @@ public class ApplicationService {
         a.setAppliedAt(LocalDateTime.now().withNano(0));
         return ApplicationResponse.from(applicationRepository.save(a));
     }
+
+    public ApplicationResponse updateStatus(Long id, UpdateApplicationStatusRequest req) {
+        JobApplication application = applicationRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy hồ sơ id=" + id));
+        String currentStatus = application.getStatus();
+        String targetStatus = req.status();
+        if (!isValidTransition(currentStatus, targetStatus)) {
+            throw new BusinessException(HttpStatus.CONFLICT, "INVALID_TRANSITION",
+                    "Không thể chuyển trạng thái từ " + currentStatus + " sang " + targetStatus);
+        }
+        application.setStatus(targetStatus);
+        if ("HIRED".equals(targetStatus)) {
+            Job job = application.getJob();
+            job.setStatus("CLOSED");
+            jobRepository.save(job);
+        }
+        return ApplicationResponse.from(applicationRepository.save(application));
+    }
+
+    private boolean isValidTransition(String from, String to) {
+        if ("SUBMITTED".equals(from)) {
+            return "REVIEWING".equals(to) || "REJECTED".equals(to);
+        }
+        if ("REVIEWING".equals(from)) {
+            return "REJECTED".equals(to) || "HIRED".equals(to);
+        }
+        return false;
+    }
 }
