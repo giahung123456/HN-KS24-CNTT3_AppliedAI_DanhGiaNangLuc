@@ -3,6 +3,9 @@ package vn.rikkei.jobmatch.ai;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -11,8 +14,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import vn.rikkei.jobmatch.common.BusinessException;
@@ -23,27 +28,67 @@ import vn.rikkei.jobmatch.job.JobRepository;
 public class AiMatchService {
 
     private static final int MAX_SKILLS = 20;
+    private static final Duration CACHE_TTL = Duration.ofMinutes(10);
+    private static final int CACHE_CLEANUP_THRESHOLD = 200;
     private static final Set<String> VALID_LEVELS = Set.of("INTERN", "FRESHER", "JUNIOR", "MIDDLE");
     private static final Pattern MARKDOWN_CODE_BLOCK =
             Pattern.compile("```(?:json)?\\s*([\\s\\S]*?)```", Pattern.CASE_INSENSITIVE);
+
+    private record CacheKey(String normalizedCv, int limit) {
+    }
+
+    private record CacheEntry(CvMatchResponse response, Instant expiresAt) {
+    }
 
     private final JobRepository jobRepository;
     private final LlmClient llmClient;
     private final LlmProperties llmProperties;
     private final ObjectMapper objectMapper;
+    private volatile Clock clock;
+    private final Map<CacheKey, CacheEntry> cache = new ConcurrentHashMap<>();
 
+    @Autowired
     public AiMatchService(JobRepository jobRepository,
                           LlmClient llmClient,
                           LlmProperties llmProperties,
                           ObjectMapper objectMapper) {
+        this(jobRepository, llmClient, llmProperties, objectMapper, Clock.systemUTC());
+    }
+
+    AiMatchService(JobRepository jobRepository,
+                   LlmClient llmClient,
+                   LlmProperties llmProperties,
+                   ObjectMapper objectMapper,
+                   Clock clock) {
         this.jobRepository = jobRepository;
         this.llmClient = llmClient;
         this.llmProperties = llmProperties;
         this.objectMapper = objectMapper;
+        this.clock = clock;
+    }
+
+    public void clearCache() {
+        cache.clear();
+    }
+
+    void setClock(Clock clock) {
+        this.clock = clock;
     }
 
     public CvMatchResponse match(CvMatchRequest request) {
         int limit = request.effectiveLimit();
+        String normalizedCv = request.cv().trim();
+        CacheKey cacheKey = new CacheKey(normalizedCv, limit);
+
+        Instant now = clock.instant();
+        CacheEntry cached = cache.get(cacheKey);
+        if (cached != null) {
+            if (now.isBefore(cached.expiresAt())) {
+                return cached.response();
+            }
+            cache.remove(cacheKey, cached);
+        }
+
         List<Job> openJobs = jobRepository.findByStatusOrderByIdAsc("OPEN");
         Map<Long, Job> openJobsById = new LinkedHashMap<>();
         for (Job job : openJobs) {
@@ -51,8 +96,22 @@ public class AiMatchService {
         }
 
         String systemPrompt = buildSystemPrompt(openJobs, limit);
-        String userPrompt = buildUserPrompt(request.cv(), limit);
+        String userPrompt = buildUserPrompt(normalizedCv, limit);
 
+        CvMatchResponse response = callAndParseWithRetry(systemPrompt, userPrompt, openJobsById, limit);
+
+        if (cache.size() >= CACHE_CLEANUP_THRESHOLD) {
+            Instant cleanupNow = clock.instant();
+            cache.entrySet().removeIf(entry -> !cleanupNow.isBefore(entry.getValue().expiresAt()));
+        }
+        cache.put(cacheKey, new CacheEntry(response, clock.instant().plus(CACHE_TTL)));
+        return response;
+    }
+
+    private CvMatchResponse callAndParseWithRetry(String systemPrompt,
+                                                  String userPrompt,
+                                                  Map<Long, Job> openJobsById,
+                                                  int limit) {
         for (int attempt = 0; attempt < 2; attempt++) {
             String effectiveUserPrompt = attempt == 0
                     ? userPrompt
@@ -64,7 +123,6 @@ public class AiMatchService {
                 return parseAndSanitize(rawContent, openJobsById, limit);
             } catch (BusinessException ex) {
                 if ("AI_BAD_OUTPUT".equals(ex.getCode()) && attempt == 0) {
-                    // Sai định dạng ở lần gọi đầu: hỏi lại đúng một lần
                     continue;
                 }
                 throw ex;
@@ -128,13 +186,11 @@ public class AiMatchService {
         }
         String trimmed = rawContent.trim();
 
-        // 1. Thử đọc trực tiếp chuỗi gốc
         JsonNode direct = tryParseExpectedSchema(trimmed);
         if (direct != null) {
             return direct;
         }
 
-        // 2. Thử bóc nội dung trong khối markdown ```json ... ``` hoặc ``` ... ```
         Matcher matcher = MARKDOWN_CODE_BLOCK.matcher(trimmed);
         while (matcher.find()) {
             String inside = matcher.group(1).trim();
@@ -148,7 +204,6 @@ public class AiMatchService {
             }
         }
 
-        // 3. Thử cắt phần nằm giữa dấu '{' đầu tiên và '}' cuối cùng (khi có chữ thừa trước/sau)
         return tryParseBetweenBraces(trimmed);
     }
 
