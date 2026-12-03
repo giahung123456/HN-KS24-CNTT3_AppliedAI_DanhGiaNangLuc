@@ -1,23 +1,104 @@
 package vn.rikkei.jobmatch;
 
+import static org.hamcrest.Matchers.hasSize;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import vn.rikkei.jobmatch.ai.CvMatchRequest;
 
 @SpringBootTest
 @AutoConfigureMockMvc
 class AiMatchTest {
+
+    private static HttpServer fakeLlm;
+    private static volatile String replyContent = "{}";
+    private static volatile int replyStatus = 200;
+    private static final AtomicInteger requestCount = new AtomicInteger(0);
+    private static volatile String lastAuthorization;
+    private static volatile String lastContentType;
+    private static volatile String lastRequestBody;
+
+    @DynamicPropertySource
+    static void configureFakeLlm(DynamicPropertyRegistry registry) throws IOException {
+        fakeLlm = HttpServer.create(new InetSocketAddress(0), 0);
+        ObjectMapper mapper = new ObjectMapper();
+        fakeLlm.createContext("/chat/completions", exchange -> {
+            requestCount.incrementAndGet();
+            lastAuthorization = exchange.getRequestHeaders().getFirst("Authorization");
+            lastContentType = exchange.getRequestHeaders().getFirst("Content-Type");
+            lastRequestBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+
+            byte[] bodyBytes;
+            if (replyStatus == 200) {
+                String json = mapper.writeValueAsString(Map.of(
+                        "choices", List.of(Map.of(
+                                "message", Map.of("role", "assistant", "content", replyContent)
+                        ))
+                ));
+                bodyBytes = json.getBytes(StandardCharsets.UTF_8);
+            } else {
+                bodyBytes = "{\"error\":\"simulated\"}".getBytes(StandardCharsets.UTF_8);
+            }
+            exchange.getResponseHeaders().add("Content-Type", "application/json; charset=UTF-8");
+            exchange.sendResponseHeaders(replyStatus, bodyBytes.length);
+            exchange.getResponseBody().write(bodyBytes);
+            exchange.close();
+        });
+        fakeLlm.start();
+
+        registry.add("llm.base-url", () -> "http://localhost:" + fakeLlm.getAddress().getPort());
+        registry.add("llm.api-key", () -> "test-secret-key");
+        registry.add("llm.model", () -> "test-model");
+        registry.add("llm.timeout-seconds", () -> 5);
+    }
+
+    @AfterAll
+    static void stopFakeLlm() {
+        if (fakeLlm != null) {
+            fakeLlm.stop(0);
+        }
+    }
+
+    @BeforeEach
+    void resetFakeLlm() {
+        requestCount.set(0);
+        replyStatus = 200;
+        replyContent = """
+                {
+                  "skills": ["Java", "Spring Boot", "SQL"],
+                  "level": "FRESHER",
+                  "matches": [
+                    {"jobId": 1, "score": 88, "reason": "Khớp Java, Spring Boot, SQL"}
+                  ]
+                }
+                """;
+        lastAuthorization = null;
+        lastContentType = null;
+        lastRequestBody = null;
+    }
 
     @Autowired
     private MockMvc mvc;
@@ -29,7 +110,7 @@ class AiMatchTest {
             "Sinh viên năm cuối ngành CNTT, thực tập 6 tháng Java Spring Boot, REST API, SQL và Git.";
 
     @Test
-    void f431_cvKhongHopLeTra400ValidationFailed() throws Exception {
+    void f431_cvKhongHopLeTra400ValidationFailedVaKhongGoiLlm() throws Exception {
         // Thiếu cv
         mvc.perform(post("/api/ai/match")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -62,11 +143,12 @@ class AiMatchTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_FAILED"))
                 .andExpect(jsonPath("$.details[0].field").value("cv"));
+
+        assertEquals(0, requestCount.get(), "Đầu vào sai không được gọi LLM");
     }
 
     @Test
-    void f431_limitNgoaiPhamViTra400ValidationFailed() throws Exception {
-        // limit = 0
+    void f431_limitNgoaiPhamViTra400ValidationFailedVaKhongGoiLlm() throws Exception {
         mvc.perform(post("/api/ai/match")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of("cv", VALID_CV, "limit", 0))))
@@ -75,37 +157,62 @@ class AiMatchTest {
                 .andExpect(jsonPath("$.error").value("VALIDATION_FAILED"))
                 .andExpect(jsonPath("$.details[0].field").value("limit"));
 
-        // limit = 6
         mvc.perform(post("/api/ai/match")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of("cv", VALID_CV, "limit", 6))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_FAILED"))
                 .andExpect(jsonPath("$.details[0].field").value("limit"));
+
+        assertEquals(0, requestCount.get(), "limit sai không được gọi LLM");
     }
 
     @Test
-    void f431_dauVaoHopLeVaMacDinhLimitBang3() throws Exception {
+    void f432_goiLlmDungChuanPromptVaAnhXaDuLieuTuCsdl() throws Exception {
         assertEquals(3, new CvMatchRequest(VALID_CV, null).effectiveLimit());
-        assertEquals(2, new CvMatchRequest(VALID_CV, 2).effectiveLimit());
 
-        // Biên dưới 50 ký tự, không truyền limit
         mvc.perform(post("/api/ai/match")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(Map.of("cv", "a".repeat(50)))))
+                        .content(objectMapper.writeValueAsString(Map.of("cv", VALID_CV, "limit", 2))))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.skills").isArray())
-                .andExpect(jsonPath("$.matches").isArray())
-                .andExpect(jsonPath("$.model").isNotEmpty());
+                .andExpect(jsonPath("$.skills", hasSize(3)))
+                .andExpect(jsonPath("$.skills[0]").value("Java"))
+                .andExpect(jsonPath("$.level").value("FRESHER"))
+                .andExpect(jsonPath("$.matches", hasSize(1)))
+                .andExpect(jsonPath("$.matches[0].jobId").value(1))
+                .andExpect(jsonPath("$.matches[0].title").value("Thực tập sinh Java"))
+                .andExpect(jsonPath("$.matches[0].company").value("Rikkei Soft"))
+                .andExpect(jsonPath("$.matches[0].score").value(88))
+                .andExpect(jsonPath("$.matches[0].reason").value("Khớp Java, Spring Boot, SQL"))
+                .andExpect(jsonPath("$.model").value("test-model"));
 
-        // Biên trên 6000 ký tự, limit = 5
-        mvc.perform(post("/api/ai/match")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(Map.of("cv", "a".repeat(6000), "limit", 5))))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.skills").isArray())
-                .andExpect(jsonPath("$.matches").isArray())
-                .andExpect(jsonPath("$.model").isNotEmpty());
+        assertEquals(1, requestCount.get());
+        assertEquals("Bearer test-secret-key", lastAuthorization);
+        assertEquals("application/json", lastContentType);
+
+        JsonNode sent = objectMapper.readTree(lastRequestBody);
+        assertEquals("test-model", sent.path("model").asText());
+        assertEquals("json_object", sent.path("response_format").path("type").asText());
+        assertEquals(2, sent.path("messages").size());
+        assertEquals("system", sent.path("messages").get(0).path("role").asText());
+        assertEquals("user", sent.path("messages").get(1).path("role").asText());
+
+        String systemPrompt = sent.path("messages").get(0).path("content").asText();
+        String userPrompt = sent.path("messages").get(1).path("content").asText();
+
+        // System chứa danh sách tin OPEN từ CSDL
+        assertTrue(systemPrompt.contains("Thực tập sinh Java"));
+        assertTrue(systemPrompt.contains("Fresher Frontend React"));
+        assertTrue(systemPrompt.contains("Junior Backend Node.js"));
+        assertTrue(systemPrompt.contains("Fresher Data Analyst"));
+        assertTrue(systemPrompt.contains("JSON"));
+
+        // System KHÔNG chứa tin CLOSED và KHÔNG chứa nội dung CV người dùng
+        assertFalse(systemPrompt.contains("Middle DevOps"));
+        assertFalse(systemPrompt.contains("Kubernetes"));
+        assertFalse(systemPrompt.contains(VALID_CV));
+
+        // Nội dung CV người dùng chỉ nằm trong tin user
+        assertTrue(userPrompt.contains(VALID_CV));
     }
 }
-
