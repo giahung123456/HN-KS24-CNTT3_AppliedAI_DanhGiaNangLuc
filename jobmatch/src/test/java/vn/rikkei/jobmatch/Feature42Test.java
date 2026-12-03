@@ -1,12 +1,16 @@
 package vn.rikkei.jobmatch;
 
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.not;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.persistence.EntityManager;
 import java.time.LocalDateTime;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -34,6 +38,12 @@ class Feature42Test {
     @Autowired
     private ApplicationRepository applicationRepository;
 
+    @Autowired
+    private EntityManager entityManager;
+
+    @Autowired
+    private ObjectMapper objectMapper;
+
     @Test
     void f421_chuyenTrangThaiHopLeVaHiredTuDongDongTin() throws Exception {
         // SUBMITTED -> REVIEWING (job vẫn OPEN)
@@ -59,6 +69,10 @@ class Feature42Test {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(1))
                 .andExpect(jsonPath("$.status").value("HIRED"));
+
+        // Đẩy xuống DB và xoá L1 cache để chắc chắn trạng thái CLOSED đã được lưu thật
+        entityManager.flush();
+        entityManager.clear();
 
         mvc.perform(get("/api/jobs/1"))
                 .andExpect(status().isOk())
@@ -170,6 +184,14 @@ class Feature42Test {
                         .content("{}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_FAILED"));
+
+        // JSON hỏng -> 400 BAD_REQUEST
+        mvc.perform(patch("/api/applications/1/status")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{invalid-json"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
 
         // Không tìm thấy hồ sơ
         mvc.perform(patch("/api/applications/9999/status")
@@ -311,6 +333,63 @@ class Feature42Test {
                 .andExpect(jsonPath("$.byLevel[3].level").value("MIDDLE"))
                 .andExpect(jsonPath("$.byLevel[3].openJobs").value(0))
                 .andExpect(jsonPath("$.byLevel[3].applications").value(1));
+    }
+
+    @Test
+    void f424_luongTichHopNopHoSoXuLyVaThongKe() throws Exception {
+        // 1. Ứng viên nộp hồ sơ vào job 3 (JUNIOR, OPEN)
+        String createBody = mvc.perform(post("/api/jobs/3/applications")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"candidateEmail\": \"junior.dev@example.com\"}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("SUBMITTED"))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        long newAppId = objectMapper.readTree(createBody).get("id").asLong();
+
+        // 2. Danh sách hồ sơ job 3 có 1 hồ sơ mới nộp và thống kê JUNIOR tăng applications lên 1
+        mvc.perform(get("/api/jobs/3/applications"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].id").value(newAppId))
+                .andExpect(jsonPath("$[0].candidateEmail").value("junior.dev@example.com"));
+
+        mvc.perform(get("/api/jobs/stats"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.byLevel[2].level").value("JUNIOR"))
+                .andExpect(jsonPath("$.byLevel[2].openJobs").value(1))
+                .andExpect(jsonPath("$.byLevel[2].applications").value(1));
+
+        // 3. Duyệt hồ sơ: SUBMITTED -> REVIEWING -> HIRED
+        mvc.perform(patch("/api/applications/" + newAppId + "/status")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\": \"REVIEWING\"}"))
+                .andExpect(status().isOk());
+        mvc.perform(patch("/api/applications/" + newAppId + "/status")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\": \"HIRED\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("HIRED"));
+
+        entityManager.flush();
+        entityManager.clear();
+
+        // 4. Kiểm tra lọc status=HIRED, job 3 biến mất khỏi GET /api/jobs, và stats JUNIOR: openJobs=0, applications=1
+        mvc.perform(get("/api/jobs/3/applications").param("status", "HIRED"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].id").value(newAppId));
+
+        mvc.perform(get("/api/jobs"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[*].id", not(hasItem(3))));
+
+        mvc.perform(get("/api/jobs/stats"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.byLevel[2].level").value("JUNIOR"))
+                .andExpect(jsonPath("$.byLevel[2].openJobs").value(0))
+                .andExpect(jsonPath("$.byLevel[2].applications").value(1));
     }
 }
 
