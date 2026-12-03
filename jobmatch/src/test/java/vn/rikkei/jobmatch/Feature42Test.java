@@ -262,5 +262,55 @@ class Feature42Test {
                 .andExpect(jsonPath("$.status").value(400))
                 .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
     }
+
+    @Test
+    void f423_thongKeTheoCapDoDungThuTuVaSoLieu() throws Exception {
+        mvc.perform(get("/api/jobs/stats"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.byLevel", hasSize(4)))
+                .andExpect(jsonPath("$.byLevel[0].level").value("INTERN"))
+                .andExpect(jsonPath("$.byLevel[0].openJobs").value(1))
+                .andExpect(jsonPath("$.byLevel[0].applications").value(1))
+                .andExpect(jsonPath("$.byLevel[1].level").value("FRESHER"))
+                .andExpect(jsonPath("$.byLevel[1].openJobs").value(2))
+                .andExpect(jsonPath("$.byLevel[1].applications").value(2))
+                .andExpect(jsonPath("$.byLevel[2].level").value("JUNIOR"))
+                .andExpect(jsonPath("$.byLevel[2].openJobs").value(1))
+                .andExpect(jsonPath("$.byLevel[2].applications").value(0))
+                .andExpect(jsonPath("$.byLevel[3].level").value("MIDDLE"))
+                .andExpect(jsonPath("$.byLevel[3].openJobs").value(0))
+                .andExpect(jsonPath("$.byLevel[3].applications").value(0));
+    }
+
+    @Test
+    void f423_thongKeTinhCaHoSoCuaTinDaDongVaMoiTrangThaiHoSo() throws Exception {
+        // Chuyển hồ sơ 1 (job 1 INTERN) sang HIRED -> job 1 thành CLOSED
+        mvc.perform(patch("/api/applications/1/status")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\": \"REVIEWING\"}"))
+                .andExpect(status().isOk());
+        mvc.perform(patch("/api/applications/1/status")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\": \"HIRED\"}"))
+                .andExpect(status().isOk());
+
+        // Thêm 1 hồ sơ REJECTED thuộc job 4 (MIDDLE, CLOSED)
+        Job job4 = jobRepository.findById(4L).orElseThrow();
+        JobApplication closedJobApp = new JobApplication();
+        closedJobApp.setJob(job4);
+        closedJobApp.setCandidateEmail("middle.closed@example.com");
+        closedJobApp.setStatus("REJECTED");
+        closedJobApp.setAppliedAt(LocalDateTime.of(2026, 1, 10, 9, 0, 0));
+        applicationRepository.save(closedJobApp);
+
+        mvc.perform(get("/api/jobs/stats"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.byLevel[0].level").value("INTERN"))
+                .andExpect(jsonPath("$.byLevel[0].openJobs").value(0))
+                .andExpect(jsonPath("$.byLevel[0].applications").value(1))
+                .andExpect(jsonPath("$.byLevel[3].level").value("MIDDLE"))
+                .andExpect(jsonPath("$.byLevel[3].openJobs").value(0))
+                .andExpect(jsonPath("$.byLevel[3].applications").value(1));
+    }
 }
 
