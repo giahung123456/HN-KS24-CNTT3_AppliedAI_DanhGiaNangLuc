@@ -1,11 +1,13 @@
 package vn.rikkei.jobmatch;
 
+import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.time.LocalDateTime;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -13,6 +15,10 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
+import vn.rikkei.jobmatch.application.ApplicationRepository;
+import vn.rikkei.jobmatch.application.JobApplication;
+import vn.rikkei.jobmatch.job.Job;
+import vn.rikkei.jobmatch.job.JobRepository;
 
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -21,6 +27,12 @@ class Feature42Test {
 
     @Autowired
     private MockMvc mvc;
+
+    @Autowired
+    private JobRepository jobRepository;
+
+    @Autowired
+    private ApplicationRepository applicationRepository;
 
     @Test
     void f421_chuyenTrangThaiHopLeVaHiredTuDongDongTin() throws Exception {
@@ -166,6 +178,89 @@ class Feature42Test {
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.status").value(404))
                 .andExpect(jsonPath("$.error").value("NOT_FOUND"));
+    }
+
+    @Test
+    void f422_layHoSoCuaTinSapTheoAppliedAtVaLocStatus() throws Exception {
+        // Job 2 có 2 hồ sơ: id=2 (-50h, REVIEWING) trước, id=3 (-10h, SUBMITTED) sau
+        mvc.perform(get("/api/jobs/2/applications"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(2)))
+                .andExpect(jsonPath("$[0].id").value(2))
+                .andExpect(jsonPath("$[0].status").value("REVIEWING"))
+                .andExpect(jsonPath("$[1].id").value(3))
+                .andExpect(jsonPath("$[1].status").value("SUBMITTED"));
+
+        // status rỗng coi như không lọc
+        mvc.perform(get("/api/jobs/2/applications").param("status", ""))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(2)));
+
+        // Lọc theo status
+        mvc.perform(get("/api/jobs/2/applications").param("status", "SUBMITTED"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].id").value(3));
+
+        mvc.perform(get("/api/jobs/2/applications").param("status", "REVIEWING"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].id").value(2));
+
+        mvc.perform(get("/api/jobs/2/applications").param("status", "HIRED"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(0)));
+    }
+
+    @Test
+    void f422_appliedAtBangNhauSapTheoIdTangDan() throws Exception {
+        Job job3 = jobRepository.findById(3L).orElseThrow();
+        LocalDateTime sameTime = LocalDateTime.of(2026, 1, 15, 10, 0, 0);
+
+        JobApplication first = new JobApplication();
+        first.setJob(job3);
+        first.setCandidateEmail("first@example.com");
+        first.setStatus("SUBMITTED");
+        first.setAppliedAt(sameTime);
+        first = applicationRepository.save(first);
+
+        JobApplication second = new JobApplication();
+        second.setJob(job3);
+        second.setCandidateEmail("second@example.com");
+        second.setStatus("SUBMITTED");
+        second.setAppliedAt(sameTime);
+        second = applicationRepository.save(second);
+
+        mvc.perform(get("/api/jobs/3/applications"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(2)))
+                .andExpect(jsonPath("$[0].id").value(first.getId()))
+                .andExpect(jsonPath("$[1].id").value(second.getId()));
+    }
+
+    @Test
+    void f422_tinChuaCoHoSoTraMangRongTinKhongCoTra404StatusLaTra400() throws Exception {
+        // Tin OPEN chưa có hồ sơ
+        mvc.perform(get("/api/jobs/3/applications"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(0)));
+
+        // Tin CLOSED chưa có hồ sơ vẫn trả 200 với mảng rỗng
+        mvc.perform(get("/api/jobs/4/applications"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(0)));
+
+        // Tin không tồn tại -> 404 NOT_FOUND
+        mvc.perform(get("/api/jobs/9999/applications"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404))
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"));
+
+        // Status lạ -> 400 BAD_REQUEST
+        mvc.perform(get("/api/jobs/2/applications").param("status", "UNKNOWN"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
     }
 }
 
