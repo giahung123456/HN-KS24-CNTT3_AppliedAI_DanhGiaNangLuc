@@ -11,6 +11,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import vn.rikkei.jobmatch.common.BusinessException;
@@ -22,6 +24,8 @@ public class AiMatchService {
 
     private static final int MAX_SKILLS = 20;
     private static final Set<String> VALID_LEVELS = Set.of("INTERN", "FRESHER", "JUNIOR", "MIDDLE");
+    private static final Pattern MARKDOWN_CODE_BLOCK =
+            Pattern.compile("```(?:json)?\\s*([\\s\\S]*?)```", Pattern.CASE_INSENSITIVE);
 
     private final JobRepository jobRepository;
     private final LlmClient llmClient;
@@ -49,8 +53,24 @@ public class AiMatchService {
         String systemPrompt = buildSystemPrompt(openJobs, limit);
         String userPrompt = buildUserPrompt(request.cv(), limit);
 
-        String rawContent = llmClient.chatCompletion(systemPrompt, userPrompt);
-        return parseAndSanitize(rawContent, openJobsById, limit);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            String effectiveUserPrompt = attempt == 0
+                    ? userPrompt
+                    : userPrompt + "\n\nLƯU Ý: Phản hồi trước không đúng định dạng JSON. "
+                    + "Hãy chỉ trả về MỘT đối tượng JSON hợp lệ duy nhất đúng cấu trúc "
+                    + "{\"skills\":[...],\"level\":\"...\",\"matches\":[{\"jobId\":1,\"score\":85,\"reason\":\"...\"}]}.";
+            try {
+                String rawContent = llmClient.chatCompletion(systemPrompt, effectiveUserPrompt);
+                return parseAndSanitize(rawContent, openJobsById, limit);
+            } catch (BusinessException ex) {
+                if ("AI_BAD_OUTPUT".equals(ex.getCode()) && attempt == 0) {
+                    // Sai định dạng ở lần gọi đầu: hỏi lại đúng một lần
+                    continue;
+                }
+                throw ex;
+            }
+        }
+        throw badOutput();
     }
 
     String buildSystemPrompt(List<Job> openJobs, int limit) {
@@ -90,18 +110,9 @@ public class AiMatchService {
     }
 
     CvMatchResponse parseAndSanitize(String rawContent, Map<Long, Job> openJobsById, int limit) {
-        JsonNode root;
-        try {
-            root = objectMapper.readTree(rawContent);
-        } catch (IOException e) {
-            throw new BusinessException(HttpStatus.BAD_GATEWAY, "AI_BAD_OUTPUT",
-                    "AI trả kết quả không hợp lệ");
-        }
-        if (root == null || !root.isObject()
-                || !root.path("skills").isArray()
-                || !root.path("matches").isArray()) {
-            throw new BusinessException(HttpStatus.BAD_GATEWAY, "AI_BAD_OUTPUT",
-                    "AI trả kết quả không hợp lệ");
+        JsonNode root = extractValidJsonObject(rawContent);
+        if (root == null) {
+            throw badOutput();
         }
 
         List<String> skills = sanitizeSkills(root.path("skills"));
@@ -109,6 +120,62 @@ public class AiMatchService {
         List<CvMatchResponse.JobMatchItem> matches = sanitizeMatches(root.path("matches"), openJobsById, limit);
 
         return new CvMatchResponse(skills, level, matches, llmProperties.getModel());
+    }
+
+    private JsonNode extractValidJsonObject(String rawContent) {
+        if (rawContent == null || rawContent.isBlank()) {
+            return null;
+        }
+        String trimmed = rawContent.trim();
+
+        // 1. Thử đọc trực tiếp chuỗi gốc
+        JsonNode direct = tryParseExpectedSchema(trimmed);
+        if (direct != null) {
+            return direct;
+        }
+
+        // 2. Thử bóc nội dung trong khối markdown ```json ... ``` hoặc ``` ... ```
+        Matcher matcher = MARKDOWN_CODE_BLOCK.matcher(trimmed);
+        while (matcher.find()) {
+            String inside = matcher.group(1).trim();
+            JsonNode fromBlock = tryParseExpectedSchema(inside);
+            if (fromBlock != null) {
+                return fromBlock;
+            }
+            JsonNode fromBlockBraces = tryParseBetweenBraces(inside);
+            if (fromBlockBraces != null) {
+                return fromBlockBraces;
+            }
+        }
+
+        // 3. Thử cắt phần nằm giữa dấu '{' đầu tiên và '}' cuối cùng (khi có chữ thừa trước/sau)
+        return tryParseBetweenBraces(trimmed);
+    }
+
+    private JsonNode tryParseBetweenBraces(String text) {
+        int start = text.indexOf('{');
+        int end = text.lastIndexOf('}');
+        if (start < 0 || end <= start) {
+            return null;
+        }
+        return tryParseExpectedSchema(text.substring(start, end + 1));
+    }
+
+    private JsonNode tryParseExpectedSchema(String jsonCandidate) {
+        if (jsonCandidate == null || jsonCandidate.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(jsonCandidate);
+            if (node != null && node.isObject()
+                    && node.path("skills").isArray()
+                    && node.path("matches").isArray()) {
+                return node;
+            }
+            return null;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
     }
 
     private List<String> sanitizeSkills(JsonNode skillsNode) {
@@ -156,11 +223,9 @@ public class AiMatchService {
             }
             Job job = openJobsById.get(jobId);
             if (job == null) {
-                // Bỏ qua jobId bịa hoặc tin đã CLOSED
                 continue;
             }
             if (!seenJobIds.add(jobId)) {
-                // Bỏ trùng, giữ lần xuất hiện đầu tiên
                 continue;
             }
             int score = extractScore(item.path("score"));
@@ -218,5 +283,10 @@ public class AiMatchService {
         long rounded = Math.round(raw);
         long clamped = Math.max(0L, Math.min(100L, rounded));
         return (int) clamped;
+    }
+
+    private BusinessException badOutput() {
+        return new BusinessException(HttpStatus.BAD_GATEWAY, "AI_BAD_OUTPUT",
+                "AI trả kết quả không hợp lệ");
     }
 }

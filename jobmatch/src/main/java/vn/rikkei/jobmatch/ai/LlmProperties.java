@@ -38,4 +38,3 @@ public class LlmProperties {
         return timeoutSeconds;
     }
 }
-
