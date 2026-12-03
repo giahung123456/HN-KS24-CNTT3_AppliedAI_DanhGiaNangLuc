@@ -1,6 +1,7 @@
 package vn.rikkei.jobmatch;
 
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -214,5 +215,81 @@ class AiMatchTest {
 
         // Nội dung CV người dùng chỉ nằm trong tin user
         assertTrue(userPrompt.contains(VALID_CV));
+    }
+
+    @Test
+    void f433_lamSachSkillsLevelVaMatchesBoIdBiaClosedTrungLapVaCatLimit() throws Exception {
+        // Tạo 25 skills (gồm trùng hoa/thường, khoảng trắng, mục rỗng) để kiểm tra cắt tối đa 20
+        StringBuilder skillsJson = new StringBuilder("[");
+        skillsJson.append("\"  Java  \", \"\", \"   \", \"java\", \"JAVA\", \"Spring Boot\", \"spring boot\"");
+        for (int i = 1; i <= 22; i++) {
+            skillsJson.append(", \"Skill").append(i).append("\"");
+        }
+        skillsJson.append("]");
+
+        replyContent = """
+                {
+                  "skills": %s,
+                  "level": "  fresher ",
+                  "matches": [
+                    {"jobId": 99999, "score": 99, "reason": "ID bịa"},
+                    {"jobId": 4, "score": 95, "reason": "Tin đã đóng CLOSED"},
+                    {"jobId": 5, "title": "Tiêu đề bịa", "company": "Công ty bịa", "score": 85.4, "reason": "  Khớp SQL  "},
+                    {"jobId": 2, "score": 84.6, "reason": "Khớp Frontend"},
+                    {"jobId": 1, "score": 150.7, "reason": "Rất khớp Java"},
+                    {"jobId": 1, "score": 10, "reason": "Bản trùng lặp phải bỏ"},
+                    {"jobId": 3, "score": -20.5, "reason": "Điểm âm kẹp về 0"}
+                  ]
+                }
+                """.formatted(skillsJson.toString());
+
+        // Không truyền limit -> mặc định 3; thứ tự sau sort: job1(100), job2(85), job5(85), [bị cắt: job3(0)]
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("cv", VALID_CV))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.skills", hasSize(20)))
+                .andExpect(jsonPath("$.skills[0]").value("Java"))
+                .andExpect(jsonPath("$.skills[1]").value("Spring Boot"))
+                .andExpect(jsonPath("$.skills[2]").value("Skill1"))
+                .andExpect(jsonPath("$.level").value("FRESHER"))
+                .andExpect(jsonPath("$.matches", hasSize(3)))
+                .andExpect(jsonPath("$.matches[0].jobId").value(1))
+                .andExpect(jsonPath("$.matches[0].title").value("Thực tập sinh Java"))
+                .andExpect(jsonPath("$.matches[0].company").value("Rikkei Soft"))
+                .andExpect(jsonPath("$.matches[0].score").value(100))
+                .andExpect(jsonPath("$.matches[0].reason").value("Rất khớp Java"))
+                .andExpect(jsonPath("$.matches[1].jobId").value(2))
+                .andExpect(jsonPath("$.matches[1].score").value(85))
+                .andExpect(jsonPath("$.matches[2].jobId").value(5))
+                .andExpect(jsonPath("$.matches[2].title").value("Fresher Data Analyst"))
+                .andExpect(jsonPath("$.matches[2].company").value("Insight Co"))
+                .andExpect(jsonPath("$.matches[2].score").value(85))
+                .andExpect(jsonPath("$.matches[2].reason").value("Khớp SQL"))
+                .andExpect(jsonPath("$.model").value("test-model"));
+    }
+
+    @Test
+    void f433_levelNgoaiDanhSachTraNullVaKhongCoTinHopLeTraMatchesRong() throws Exception {
+        replyContent = """
+                {
+                  "skills": ["Docker", "docker"],
+                  "level": "SENIOR_ARCHITECT",
+                  "matches": [
+                    {"jobId": 99999, "score": 90, "reason": "Không tồn tại"},
+                    {"jobId": 4, "score": 80, "reason": "Tin đã CLOSED"}
+                  ]
+                }
+                """;
+
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("cv", VALID_CV, "limit", 2))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.skills", hasSize(1)))
+                .andExpect(jsonPath("$.skills[0]").value("Docker"))
+                .andExpect(jsonPath("$.level").value(nullValue()))
+                .andExpect(jsonPath("$.matches", hasSize(0)))
+                .andExpect(jsonPath("$.model").value("test-model"));
     }
 }

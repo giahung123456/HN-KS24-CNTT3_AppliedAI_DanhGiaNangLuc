@@ -4,9 +4,13 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import vn.rikkei.jobmatch.common.BusinessException;
@@ -15,6 +19,9 @@ import vn.rikkei.jobmatch.job.JobRepository;
 
 @Service
 public class AiMatchService {
+
+    private static final int MAX_SKILLS = 20;
+    private static final Set<String> VALID_LEVELS = Set.of("INTERN", "FRESHER", "JUNIOR", "MIDDLE");
 
     private final JobRepository jobRepository;
     private final LlmClient llmClient;
@@ -43,7 +50,7 @@ public class AiMatchService {
         String userPrompt = buildUserPrompt(request.cv(), limit);
 
         String rawContent = llmClient.chatCompletion(systemPrompt, userPrompt);
-        return parseResponse(rawContent, openJobsById);
+        return parseAndSanitize(rawContent, openJobsById, limit);
     }
 
     String buildSystemPrompt(List<Job> openJobs, int limit) {
@@ -82,7 +89,7 @@ public class AiMatchService {
                 + cv + "\n</cv>";
     }
 
-    private CvMatchResponse parseResponse(String rawContent, Map<Long, Job> openJobsById) {
+    CvMatchResponse parseAndSanitize(String rawContent, Map<Long, Job> openJobsById, int limit) {
         JsonNode root;
         try {
             root = objectMapper.readTree(rawContent);
@@ -90,42 +97,126 @@ public class AiMatchService {
             throw new BusinessException(HttpStatus.BAD_GATEWAY, "AI_BAD_OUTPUT",
                     "AI trả kết quả không hợp lệ");
         }
-        if (root == null || !root.isObject()) {
+        if (root == null || !root.isObject()
+                || !root.path("skills").isArray()
+                || !root.path("matches").isArray()) {
             throw new BusinessException(HttpStatus.BAD_GATEWAY, "AI_BAD_OUTPUT",
                     "AI trả kết quả không hợp lệ");
         }
 
-        List<String> skills = new ArrayList<>();
-        JsonNode skillsNode = root.path("skills");
-        if (skillsNode.isArray()) {
-            for (JsonNode item : skillsNode) {
-                if (item.isTextual()) {
-                    skills.add(item.asText());
-                }
-            }
-        }
-
-        String level = root.path("level").isTextual() ? root.path("level").asText() : null;
-
-        List<CvMatchResponse.JobMatchItem> matches = new ArrayList<>();
-        JsonNode matchesNode = root.path("matches");
-        if (matchesNode.isArray()) {
-            for (JsonNode item : matchesNode) {
-                if (!item.isObject() || !item.path("jobId").canConvertToLong()) {
-                    continue;
-                }
-                long jobId = item.path("jobId").asLong();
-                Job job = openJobsById.get(jobId);
-                if (job == null) {
-                    continue;
-                }
-                int score = item.path("score").isNumber() ? (int) Math.round(item.path("score").asDouble()) : 0;
-                String reason = item.path("reason").isTextual() ? item.path("reason").asText("") : "";
-                matches.add(new CvMatchResponse.JobMatchItem(
-                        job.getId(), job.getTitle(), job.getCompany(), score, reason));
-            }
-        }
+        List<String> skills = sanitizeSkills(root.path("skills"));
+        String level = sanitizeLevel(root.path("level"));
+        List<CvMatchResponse.JobMatchItem> matches = sanitizeMatches(root.path("matches"), openJobsById, limit);
 
         return new CvMatchResponse(skills, level, matches, llmProperties.getModel());
+    }
+
+    private List<String> sanitizeSkills(JsonNode skillsNode) {
+        List<String> result = new ArrayList<>();
+        Set<String> seenLower = new HashSet<>();
+        for (JsonNode item : skillsNode) {
+            if (!item.isTextual()) {
+                continue;
+            }
+            String trimmed = item.asText().trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            if (seenLower.add(trimmed.toLowerCase(Locale.ROOT))) {
+                result.add(trimmed);
+                if (result.size() >= MAX_SKILLS) {
+                    break;
+                }
+            }
+        }
+        return result;
+    }
+
+    private String sanitizeLevel(JsonNode levelNode) {
+        if (!levelNode.isTextual()) {
+            return null;
+        }
+        String normalized = levelNode.asText().trim().toUpperCase(Locale.ROOT);
+        return VALID_LEVELS.contains(normalized) ? normalized : null;
+    }
+
+    private List<CvMatchResponse.JobMatchItem> sanitizeMatches(JsonNode matchesNode,
+                                                               Map<Long, Job> openJobsById,
+                                                               int limit) {
+        List<CvMatchResponse.JobMatchItem> result = new ArrayList<>();
+        Set<Long> seenJobIds = new HashSet<>();
+
+        for (JsonNode item : matchesNode) {
+            if (!item.isObject()) {
+                continue;
+            }
+            Long jobId = extractJobId(item.path("jobId"));
+            if (jobId == null) {
+                continue;
+            }
+            Job job = openJobsById.get(jobId);
+            if (job == null) {
+                // Bỏ qua jobId bịa hoặc tin đã CLOSED
+                continue;
+            }
+            if (!seenJobIds.add(jobId)) {
+                // Bỏ trùng, giữ lần xuất hiện đầu tiên
+                continue;
+            }
+            int score = extractScore(item.path("score"));
+            String reason = item.path("reason").isTextual() ? item.path("reason").asText().trim() : "";
+            result.add(new CvMatchResponse.JobMatchItem(
+                    job.getId(),
+                    job.getTitle(),
+                    job.getCompany(),
+                    score,
+                    reason
+            ));
+        }
+
+        result.sort(Comparator.comparingInt(CvMatchResponse.JobMatchItem::score).reversed()
+                .thenComparingLong(CvMatchResponse.JobMatchItem::jobId));
+
+        if (result.size() > limit) {
+            return new ArrayList<>(result.subList(0, limit));
+        }
+        return result;
+    }
+
+    private Long extractJobId(JsonNode node) {
+        if (node == null || node.isNull() || node.isMissingNode()) {
+            return null;
+        }
+        if (node.isIntegralNumber() && node.canConvertToLong()) {
+            return node.asLong();
+        }
+        if (node.isTextual()) {
+            String text = node.asText().trim();
+            try {
+                return Long.parseLong(text);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private int extractScore(JsonNode node) {
+        double raw = 0.0;
+        if (node != null && node.isNumber()) {
+            raw = node.asDouble();
+        } else if (node != null && node.isTextual()) {
+            try {
+                raw = Double.parseDouble(node.asText().trim());
+            } catch (NumberFormatException ignored) {
+                raw = 0.0;
+            }
+        }
+        if (Double.isNaN(raw)) {
+            return 0;
+        }
+        long rounded = Math.round(raw);
+        long clamped = Math.max(0L, Math.min(100L, rounded));
+        return (int) clamped;
     }
 }
